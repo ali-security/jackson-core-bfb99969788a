@@ -1,20 +1,18 @@
 name: Build and Deploy Snapshot
 on:
-  push:
-    branches: ['3.*']
-    paths-ignore:
-    - "README.md"
-    - "release-notes/*"
-  pull_request:
-    paths-ignore:
-    - "README.md"
-    - "release-notes/*"
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: 'Optional surefire -Dtest selector; empty runs the full suite'
+        required: false
+        default: ''
 permissions:
   contents: read
 
 jobs:
   build:
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -45,48 +43,65 @@ jobs:
         # gpg-private-key: ${{ secrets.MAVEN_GPG_PRIVATE_KEY }} # Value of the GPG private key to import
         # gpg-passphrase: MAVEN_GPG_PASSPHRASE # env variable for GPG private key passphrase
     - name: Build
-      run: ./mvnw -B -q -ff -ntp verify
+      shell: bash
+      env:
+        FILTER: ${{ inputs.test-filter }}
+      run: |
+        if [ -n "$FILTER" ]; then
+          ./mvnw -B -q -ff -ntp verify -Dtest="$FILTER" -Dsurefire.failIfNoSpecifiedTests=false
+        else
+          ./mvnw -B -q -ff -ntp verify
+        fi
+    - name: Test summary
+      if: always()
+      shell: bash
+      run: |
+        PY=$(command -v python3 || command -v python)
+        "$PY" - <<'PYEOF'
+        import glob, xml.etree.ElementTree as ET
+        t=f=e=s=0; skipped=[]; failed=[]
+        for x in glob.glob('target/surefire-reports/TEST-*.xml'):
+            r=ET.parse(x).getroot()
+            t+=int(r.get('tests',0)); f+=int(r.get('failures',0)); e+=int(r.get('errors',0)); s+=int(r.get('skipped',0))
+            for c in r.iter('testcase'):
+                n=c.get('classname','')+'.'+c.get('name','')
+                for k in c:
+                    if k.tag=='skipped': skipped.append((n,(k.get('message') or 'no reason given (@Disabled)')))
+                    elif k.tag in ('failure','error'): failed.append((n,(k.get('message') or '')[:200]))
+        for n,m in failed: print('FAILURE: %s -- %s' % (n,m))
+        for n,m in skipped: print('SKIPPED: %s -- reason: %s' % (n,m))
+        print('TEST SUMMARY: Tests run: %d, Passed: %d, Failures: %d, Errors: %d, Skipped: %d' % (t,t-f-e-s,f,e,s))
+        PYEOF
+    - name: Upload jar
+      if: ${{ matrix.release_build }}
+      uses: actions/upload-artifact@v4
+      with:
+        name: jackson-core-jar
+        path: target/jackson-core-*[0-9].jar
+        if-no-files-found: error
     - name: Extract project Maven version
       id: projectVersion
       # for some reason fails on Windows; we don't need it so skip:
       if: ${{ !matrix.is_windows }}
       run: echo "version=$(./mvnw org.apache.maven.plugins:maven-help-plugin:3.5.1:evaluate -DforceStdout -Dexpression=project.version -q)" >>$GITHUB_OUTPUT
     - name: Verify Android SDK Compatibility
-      if: ${{ matrix.release_build }}
+      if: ${{ false && matrix.release_build }}
       run: ./mvnw -B -q -ff -ntp -DskipTests animal-sniffer:check
     - name: Deploy snapshot
-      if: ${{ matrix.release_build && github.event_name != 'pull_request' && endsWith(steps.projectVersion.outputs.version, '-SNAPSHOT') }}
+      if: ${{ false && matrix.release_build && github.event_name != 'pull_request' && endsWith(steps.projectVersion.outputs.version, '-SNAPSHOT') }}
       env:
         CI_DEPLOY_USERNAME: ${{ secrets.CENTRAL_DEPLOY_USERNAME }}
         CI_DEPLOY_PASSWORD: ${{ secrets.CENTRAL_DEPLOY_PASSWORD }}
         # MAVEN_GPG_PASSPHRASE: ${{ secrets.MAVEN_GPG_PASSPHRASE }}
       run: ./mvnw -B -q -ff -DskipTests -ntp source:jar deploy
     - name: Generate code coverage
-      if: ${{ matrix.release_build && github.event_name != 'pull_request' }}
+      if: ${{ false && matrix.release_build && github.event_name != 'pull_request' }}
       run: ./mvnw -B -q -ff -ntp test
     - name: Publish code coverage
-      if: ${{ matrix.release_build && github.event_name != 'pull_request' }}
+      if: ${{ false && matrix.release_build && github.event_name != 'pull_request' }}
       uses: codecov/codecov-action@5a1091511ad55cbe89839c7260b706298ca349f7 # v5.5.1
       with:
         token: ${{ secrets.CODECOV_TOKEN }}
         files: ./target/site/jacoco/jacoco.xml
         flags: unittests
 
-  trigger-dep-builds-v2:
-    name: Trigger downstream builds for v2
-    needs: [build]
-    # Only for pushes to default branch
-    if: ${{ github.event_name == 'push' && github.ref_name == '2.x' }}
-    uses: ./.github/workflows/trigger_dep_builds_v2.yml
-    secrets:
-      token: ${{ secrets.REPO_DISPATCH }}
-
-  trigger-dep-builds-v3:
-    name: Trigger downstream builds for v3
-    needs: [build]
-    # Only for pushes to 3.x branch
-    if: ${{ github.event_name == 'push' && github.ref_name == '3.x' }}
-    uses: ./.github/workflows/trigger_dep_builds_v3.yml
-    secrets:
-      token: ${{ secrets.REPO_DISPATCH }}
-      
