@@ -1,8 +1,11 @@
 package tools.jackson.core.unittest.io;
 
 import java.math.BigInteger;
+import java.util.concurrent.TimeUnit;
+import java.util.regex.Pattern;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 
 import tools.jackson.core.io.NumberInput;
 import tools.jackson.core.unittest.JacksonCoreTestBase;
@@ -108,6 +111,10 @@ class NumberInputTest
         assertTrue(NumberInput.looksLikeValidNumber("1.4E-45"));
         assertTrue(NumberInput.looksLikeValidNumber("1.4e+45"));
 
+        // Fully populated form: sign, integer part, fraction, signed exponent
+        assertTrue(NumberInput.looksLikeValidNumber("+1.2e+3"));
+        assertTrue(NumberInput.looksLikeValidNumber("-12.34E-56"));
+
         // https://github.com/FasterXML/jackson-core/issues/1308
         assertTrue(NumberInput.looksLikeValidNumber("0."));
         assertTrue(NumberInput.looksLikeValidNumber("6."));
@@ -142,5 +149,73 @@ class NumberInputTest
         assertFalse(NumberInput.looksLikeValidNumber("+."));
         assertFalse(NumberInput.looksLikeValidNumber("-E"));
         assertFalse(NumberInput.looksLikeValidNumber("+E"));
+
+        assertFalse(NumberInput.looksLikeValidNumber("1.2.3"));
+        assertFalse(NumberInput.looksLikeValidNumber("1.e5"));
+        assertFalse(NumberInput.looksLikeValidNumber("1e"));
+        assertFalse(NumberInput.looksLikeValidNumber("1e+"));
+        assertFalse(NumberInput.looksLikeValidNumber("1e5x"));
+        assertFalse(NumberInput.looksLikeValidNumber("1e5.0"));
+        assertFalse(NumberInput.looksLikeValidNumber("--1"));
+        assertFalse(NumberInput.looksLikeValidNumber("1 "));
+        assertFalse(NumberInput.looksLikeValidNumber(" 1"));
+        assertFalse(NumberInput.looksLikeValidNumber("0x1F"));
+    }
+
+    // [core#1649]: hand-rolled implementation must accept exactly what the
+    // original Regexp-based one did
+    @Test
+    void looksLikeValidNumberMatchesLegacyRegexps()
+    {
+        final Pattern patternFloat = Pattern.compile("[+-]?[0-9]*[\\.]?[0-9]+([eE][+-]?[0-9]+)?");
+        final Pattern patternTrailingDot = Pattern.compile("[+-]?[0-9]+[\\.]");
+        // Digit-class bounds ('0', '9') plus the chars just outside it ('/', ':')
+        // to catch off-by-one in digit checks; rest are the structural characters
+        final char[] alphabet = new char[] { '0', '9', '/', ':', '+', '-', '.', 'e', 'E' };
+
+        // Length 5 needed to reach forms combining both signs ("+1e+1") or
+        // integer + fraction + exponent ("1.2e3"); ~66k inputs, runs in ~50 msec
+        _verifyAgainstRegexps(patternFloat, patternTrailingDot, alphabet, "", 5);
+    }
+
+    private void _verifyAgainstRegexps(Pattern patternFloat, Pattern patternTrailingDot,
+            char[] alphabet, String prefix, int remainingLength)
+    {
+        if (!prefix.isEmpty()) {
+            boolean exp = patternFloat.matcher(prefix).matches()
+                    || patternTrailingDot.matcher(prefix).matches();
+            assertEquals(exp, NumberInput.looksLikeValidNumber(prefix),
+                    "Mismatch for input '"+prefix+"'");
+        }
+        if (remainingLength > 0) {
+            for (char c : alphabet) {
+                _verifyAgainstRegexps(patternFloat, patternTrailingDot, alphabet,
+                        prefix + c, remainingLength - 1);
+            }
+        }
+    }
+
+    // [core#1649]: long digit runs followed by a non-matching tail caused
+    // polynomial (quadratic) backtracking with the old Regexp-based check;
+    // must now be rejected in linear time
+    @Test
+    @Timeout(value = 2000, unit = TimeUnit.MILLISECONDS, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    void looksLikeValidNumberNoCatastrophicBacktracking()
+    {
+        final String digits = "1".repeat(100_000);
+        // trailing garbage
+        assertFalse(NumberInput.looksLikeValidNumber(digits + "x"));
+        // with leading sign
+        assertFalse(NumberInput.looksLikeValidNumber("-" + digits + "x"));
+        assertFalse(NumberInput.looksLikeValidNumber("+" + digits + "x"));
+        // trailing dot followed by garbage
+        assertFalse(NumberInput.looksLikeValidNumber(digits + ".x"));
+        // exponent marker without exponent digits
+        assertFalse(NumberInput.looksLikeValidNumber(digits + "e"));
+        assertFalse(NumberInput.looksLikeValidNumber(digits + "E-"));
+        // and long-but-valid inputs still accepted
+        assertTrue(NumberInput.looksLikeValidNumber(digits));
+        assertTrue(NumberInput.looksLikeValidNumber("-" + digits + "."));
+        assertTrue(NumberInput.looksLikeValidNumber(digits + "." + digits + "e+" + digits));
     }
 }
